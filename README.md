@@ -1,235 +1,209 @@
-# Substrate Node Template
+# SubstrateTaskAuction
 
-[![Try on playground](https://img.shields.io/badge/Playground-Node_Template-brightgreen?logo=Parity%20Substrate)](https://docs.substrate.io/playground/) [![Matrix](https://img.shields.io/matrix/substrate-technical:matrix.org)](https://matrix.to/#/#substrate-technical:matrix.org)
+A [Substrate](https://www.substrate.io/) blockchain node built on the Substrate Node Template (`devhub/latest`) featuring a custom FRAME pallet (`pallet-task-auction`) for reverse-auction distributed task allocation with linear threshold pricing, escrowed deposits, and third-party dispute arbitration.
 
-A fresh FRAME-based [Substrate](https://www.substrate.io/) node, ready for hacking :rocket:
+## Overview
 
-## Getting Started
+In `pallet-task-auction`, a task owner creates an auction with an escrowed `bounty`, a `deposit`, a `terminal_block`, a designated `arbitrator`, and arbitrary task payload bytes (`data`). Bidders compete in a **reverse auction** by submitting strictly lower bids (governed by `MinBidRatio`).
 
-Follow the steps below to get started with the Node Template, or get it up and running right from
-your browser in just a few clicks using
-the [Substrate Playground](https://docs.substrate.io/playground/) :hammer_and_wrench:
+At any block number `now`, the auction's base price ramps linearly from `0` at `initial_block` up to `bounty` at `terminal_block` (`Auction::get_base_price`):
 
-### Using Nix
+- While `now < terminal_block`: `bounty * (now - initial_block) / (terminal_block - initial_block)`
+- Once `now >= terminal_block`: `bounty`
 
-Install [nix](https://nixos.org/) and optionally [direnv](https://github.com/direnv/direnv) and
-[lorri](https://github.com/target/lorri) for a fully plug and play experience for setting up the
-development environment. To get all the correct dependencies activate direnv `direnv allow` and
-lorri `lorri shell`.
+An auction becomes **assigned** (`Auction::is_assigned`) whenever the current lowest (top) bid satisfies `top_bid <= get_base_price()`. This threshold can be crossed as block numbers advance, when a sufficiently low `bid` is submitted, or when `extend` raises `bounty` / changes `terminal_block`.
 
-### Rust Setup
+Both the owner (`bounty + deposit`) and the current top bidder (`deposit`) hold reserved funds via `ReservableCurrency`. If a bidder is outbid, their deposit is automatically unreserved.
 
-First, complete the [basic Rust setup instructions](./docs/rust-setup.md).
+### Auction Lifecycle
 
-### Run
-
-Use Rust's native `cargo` command to build and launch the template node:
-
-```sh
-cargo run --release -- --dev --tmp
+```mermaid
+flowchart TD
+    Start(("Start")) -->|"create"| Open["Open (unassigned)"]
+    Open -->|"bid, extend, retract"| Open
+    Open -->|"cancel (owner)"| Cancelled["Cancelled (removed)"]
+    Open -->|"top_bid ≤ base_price"| Assigned["Assigned (top_bid ≤ base_price)"]
+    Assigned -->|"retract (forfeits deposit)"| Open
+    Assigned -->|"confirm (owner)"| Confirmed["Confirmed (removed)"]
+    Assigned -->|"dispute (owner or bidder)"| Disputed["Disputed (in_dispute = true)"]
+    Disputed -->|"retract (forfeits deposit, clears dispute)"| Open
+    Disputed -->|"confirm (owner)"| Confirmed
+    Disputed -->|"arbitrate (fulfilled: true / false)"| Arbitrated["Arbitrated (removed)"]
 ```
 
-### Build
+Notes from the current implementation in [`pallets/task_auction/src/lib.rs`](./pallets/task_auction/src/lib.rs):
 
-The `cargo run` command will perform an initial build. Use the following command to build the node
-without launching it:
+- `retract` pops the top bid and walks backward through the bid stack until either no prior bid remains or a previous bidder can re-reserve `auction.deposit`. It clears `in_dispute` if set; if the promoted bid is still `<= get_base_price()`, the auction remains assigned.
+- `confirm` checks `OwnerRequired` and `AuctionNotAssigned` but does not check `!auction.in_dispute`.
+- `cancel` refunds the owner and top bidder; if a top bid exists with `price <= auction.bounty`, the owner forfeits `auction.deposit` to that bidder.
+- `arbitrate` unreserves both deposits, transfers `price` from owner to bidder when `fulfilled` is `true`, and transfers `auction.deposit` from the losing party (`owner` if `fulfilled`, `bidder` otherwise) to `arbitrator`.
+
+## Pallet API (`pallet-task-auction`)
+
+Mounted in the runtime ([`runtime/src/lib.rs`](./runtime/src/lib.rs)) as `TaskAuction: pallet_task_auction`.
+
+Key type aliases:
+
+- `AccountIdOf<T> = <T as frame_system::Config>::AccountId`
+- `BalanceOf<T> = <<T as Config>::Currency as Currency<AccountIdOf<T>>>::Balance`
+- `Key<T> = (AccountIdOf<T>, <T as frame_system::Config>::Index)`
+
+### `Config` Parameters
+
+| Item | Trait Bound / Attribute | Runtime (`runtime/src/lib.rs`) | Test Mock (`mock.rs`) |
+| --- | --- | --- | --- |
+| `Event` | `From<Event<Self>> + IsType<<Self as frame_system::Config>::Event>` | `Event` | `Event` |
+| `Currency` | `ReservableCurrency<Self::AccountId>` | `Balances` (`Balance = u128`, `ExistentialDeposit = 500`) | `Balances` (`Balance = u128`, `ExistentialDeposit = 500`) |
+| `MinBounty` | `#[pallet::constant] Get<BalanceOf<Self>>` | `ExistentialDeposit` (`500`) | `ExistentialDeposit` (`500`) |
+| `MinDeposit` | `#[pallet::constant] Get<BalanceOf<Self>>` | `ExistentialDeposit` (`500`) | `ExistentialDeposit` (`500`) |
+| `MinBidRatio` | `#[pallet::constant] Get<u8>` | `250` (`prev_price * 250 > price * 255`) | `250` |
+| `MaxDataSize` | `#[pallet::constant] Get<u32>` | `1024` bytes | `1024` bytes |
+
+### Storage
+
+| Storage Item | Getter | Type | Hasher(s) | Description |
+| --- | --- | --- | --- | --- |
+| `Auctions<T>` | `auctions` | `StorageMap<_, Twox64Concat, Key<T>, Auction<T>, OptionQuery>` | `Twox64Concat` | Active auctions keyed by `(owner, account_nonce)`. Deleted on `confirm`, `cancel`, or `arbitrate`. |
+| `Bids<T>` | `bids` | `StorageDoubleMap<_, Twox64Concat, Key<T>, Twox64Concat, Key<T>, (Key<T>, BalanceOf<T>), OptionQuery>` | `Twox64Concat`, `Twox64Concat` | Per-auction linked stack of bids. `Key::<T>::default()` stores `(top_bid_key, top_price)`; each bid entry `bid_key = (bidder, prev_key.1 + 1)` stores `(prev_key, price)`. |
+
+`Auction<T>` fields: `arbitrator: T::AccountId`, `bounty: BalanceOf<T>`, `deposit: BalanceOf<T>`, `initial_block: T::BlockNumber`, `terminal_block: T::BlockNumber`, `data: Vec<u8>`, `in_dispute: bool`.
+
+### Extrinsics
+
+All dispatchables require a signed origin (`ensure_signed`). Weights are currently placeholder constants (`10_000 + DbWeight`).
+
+| Call | Arguments | Caller | Key Checks & Effects | Event |
+| --- | --- | --- | --- | --- |
+| `create` | `arbitrator: T::AccountId`, `bounty: BalanceOf<T>`, `deposit: BalanceOf<T>`, `terminal_block: T::BlockNumber`, `data: Vec<u8>` | Any account (owner) | Checks `bounty >= MinBounty`, `deposit >= MinDeposit`, `data.len() <= MaxDataSize`. Reserves `bounty + deposit` and stores auction under `(owner, account_nonce)`. | `Created` |
+| `extend` | `auction_key: Key<T>`, `bounty: BalanceOf<T>`, `terminal_block: T::BlockNumber` | Owner | Auction must be unassigned and `bounty > auction.bounty + MinBounty`. Reserves `bounty - auction.bounty` and updates `bounty` and `terminal_block` (does not enforce that `terminal_block` increases). | `Extended` |
+| `bid` | `auction_key: Key<T>`, `price: BalanceOf<T>` | Non-owner, non-arbitrator | If a prior bid exists, auction must be unassigned and `prev_price * MinBidRatio > price * 255`. The first bid may exceed `auction.bounty`. Unreserves the previous top bidder's deposit, reserves the new bidder's deposit, and pushes onto `Bids`. | `Bid` |
+| `retract` | `auction_key: Key<T>` | Current top bidder | Unreserves deposit; transfers deposit to owner if assigned. Pops bids until empty or a prior bidder can re-reserve `deposit`, and clears `in_dispute` if set. | `Retracted` |
+| `confirm` | `auction_key: Key<T>` | Owner | Requires an assigned top bid. Unreserves both deposits, transfers `price` from owner to bidder, and deletes auction and bids. | `Confirmed` |
+| `cancel` | `auction_key: Key<T>` | Owner | Requires auction to be unassigned. Unreserves owner (and top bidder, if any); if a top bid exists with `price <= bounty`, transfers `deposit` from owner to bidder. Deletes auction and bids. | `Cancelled` |
+| `dispute` | `auction_key: Key<T>` | Owner or top bidder | Requires assigned top bid and `!in_dispute`. Sets `in_dispute = true`. | `Disputed` |
+| `arbitrate` | `auction_key: Key<T>`, `fulfilled: bool` | Arbitrator | Requires `in_dispute`. Unreserves both deposits; if `fulfilled`, transfers `price` from owner to bidder and owner pays `deposit` to arbitrator, otherwise bidder pays `deposit` to arbitrator. Deletes auction and bids. | `Arbitrated` |
+
+### Events
+
+| Event | Fields |
+| --- | --- |
+| `Created` | `auction_key: Key<T>`, `bounty: BalanceOf<T>`, `terminal_block: T::BlockNumber` |
+| `Extended` | `auction_key: Key<T>`, `bounty: BalanceOf<T>`, `terminal_block: T::BlockNumber` |
+| `Bid` | `auction_key: Key<T>`, `bid_key: Key<T>`, `price: BalanceOf<T>` |
+| `Retracted` | `auction_key: Key<T>`, `bid_key: Key<T>`, `price: BalanceOf<T>` |
+| `Confirmed` | `auction_key: Key<T>` |
+| `Cancelled` | `auction_key: Key<T>` |
+| `Disputed` | `auction_key: Key<T>` |
+| `Arbitrated` | `auction_key: Key<T>`, `fulfilled: bool` |
+
+### Errors
+
+| Error | Description |
+| --- | --- |
+| `AuctionKeyNotFound` | No auction exists for the given `auction_key`. |
+| `AuctionAssigned` | Action is disallowed once `top_bid <= get_base_price()` (`extend`, `bid`, `cancel`). |
+| `AuctionNotAssigned` | Action requires an assigned top bid (`confirm`, `dispute`). |
+| `AuctionDisputed` | Auction is already in dispute (`dispute`). |
+| `AuctionNotDisputed` | Auction is not in dispute (`arbitrate`). |
+| `MinBountyRequired` | `bounty < MinBounty` on `create`, or `bounty <= auction.bounty + MinBounty` on `extend`. |
+| `MinDepositRequired` | `deposit < MinDeposit` on `create`. |
+| `MinBidRatioRequired` | New bid does not satisfy `prev_price * MinBidRatio > price * 255`. |
+| `MaxDataSizeExceeded` | `data.len() > MaxDataSize` on `create`. |
+| `TopBidRequired` | Auction has no bids or caller is not the top bidder (`retract`). |
+| `OwnerRequired` | Caller is not `auction_key.0` (`extend`, `confirm`, `cancel`). |
+| `OriginProhibited` | Disallowed caller for the extrinsic (owner/arbitrator calling `bid`, non-party calling `dispute`, non-arbitrator calling `arbitrate`). |
+
+## Requirements
+
+- **Rust & Wasm target**: `rustup` with `stable` and `nightly` toolchains plus `wasm32-unknown-unknown` on `nightly`. See [`docs/rust-setup.md`](./docs/rust-setup.md) for OS-specific packages (Ubuntu/Debian, macOS, Arch Linux, Fedora/RHEL/CentOS), or run `./scripts/init.sh` to add the Wasm target.
+- **Substrate version pin**: All Substrate crates in `node/Cargo.toml`, `runtime/Cargo.toml`, and `pallets/task_auction/Cargo.toml` are pinned to `https://github.com/paritytech/substrate.git` at tag `devhub/latest` (`4.0.0-dev` / `0.10.0-dev`, 2021-era). Building with modern Rust toolchains may require a matching historical nightly compiler.
+- **Nix** (optional): [`shell.nix`](./shell.nix) pins `nixos-unstable` (`1fe6ed37fd9beb92afe90671c0c2a662a03463dd`) and Rust nightly `2021-09-14` with `wasm32-unknown-unknown`. [`.envrc`](./.envrc) supports `direnv allow` (with optional `lorri`).
+- **Docker** (optional): [`docker-compose.yml`](./docker-compose.yml) uses `paritytech/ci-linux:974ba3ac-20201006` and exposes WebSocket RPC port `9944`.
+
+## Build, Run & Testing
+
+### Check & Build
 
 ```sh
+# Fast check without building the Wasm runtime (from .github/workflows/check.yml)
+SKIP_WASM_BUILD=1 cargo check --release
+
+# Full release build (native node + Wasm runtime)
 cargo build --release
 ```
 
-### Embedded Docs
+> **Note on benchmarking:** `.github/workflows/check.yml` (currently configured for branch `master`) runs `pushd node && cargo check --features=runtime-benchmarks --release`. However, on `main`, [`pallets/task_auction/src/benchmarking.rs`](./pallets/task_auction/src/benchmarking.rs) still contains the unmodified Node Template stub (`do_something` / `Something::<T>`), which has not been updated for `pallet-task-auction`.
 
-Once the project has been built, the following command can be used to explore all parameters and
-subcommands:
+### Run a Local Development Node
+
+The runtime uses Aura block authoring (`MILLISECS_PER_BLOCK = 500`, `SLOT_DURATION = 500`) and GRANDPA finality, with standard `SystemApi` and `TransactionPaymentApi` RPC extensions (no custom pallet RPCs).
 
 ```sh
-./target/release/substrate-task-auction -h
-```
+# Build and launch a temporary single-node dev chain
+cargo run --release -- --dev --tmp
 
-## Run
-
-The provided `cargo run` command will launch a temporary node and its state will be discarded after
-you terminate the process. After the project has been built, there are other ways to launch the
-node.
-
-### Single-Node Development Chain
-
-This command will start the single-node development chain with non-persistent state:
-
-```bash
+# Or run the compiled binary directly
 ./target/release/substrate-task-auction --dev
-```
 
-Purge the development chain's state:
+# Persist chain state to a directory
+./target/release/substrate-task-auction --dev --base-path ./my-chain-state/
 
-```bash
+# Purge dev chain state
 ./target/release/substrate-task-auction purge-chain --dev
-```
 
-Start the development chain with detailed logging:
-
-```bash
+# Debug logging and backtraces
 RUST_BACKTRACE=1 ./target/release/substrate-task-auction -ldebug --dev
-```
 
-> Development chain means that the state of our chain will be in a tmp folder while the nodes are
-> running. Also, **alice** account will be authority and sudo account as declared in the
-> [genesis state](https://github.com/substrate-developer-hub/substrate-node-template/blob/main/node/src/chain_spec.rs#L49).
-> At the same time the following accounts will be pre-funded:
-> - Alice
-> - Bob
-> - Alice//stash
-> - Bob//stash
-
-In case of being interested in maintaining the chain' state between runs a base path must be added
-so the db can be stored in the provided folder instead of a temporal one. We could use this folder
-to store different chain databases, as a different folder will be created per different chain that
-is ran. The following commands shows how to use a newly created folder as our db base path.
-
-```bash
-// Create a folder to use as the db base path
-$ mkdir my-chain-state
-
-// Use of that folder to store the chain state
-$ ./target/release/substrate-task-auction --dev --base-path ./my-chain-state/
-
-// Check the folder structure created inside the base path after running the chain
-$ ls ./my-chain-state
-chains
-$ ls ./my-chain-state/chains/
-dev
-$ ls ./my-chain-state/chains/dev
-db keystore network
-```
-
-
-### Connect with Polkadot-JS Apps Front-end
-
-Once the node template is running locally, you can connect it with **Polkadot-JS Apps** front-end
-to interact with your chain. [Click
-here](https://polkadot.js.org/apps/#/explorer?rpc=ws://localhost:9944) connecting the Apps to your
-local node template.
-
-### Multi-Node Local Testnet
-
-If you want to see the multi-node consensus algorithm in action, refer to our
-[Start a Private Network tutorial](https://docs.substrate.io/tutorials/v3/private-network).
-
-## Template Structure
-
-A Substrate project such as this consists of a number of components that are spread across a few
-directories.
-
-### Node
-
-A blockchain node is an application that allows users to participate in a blockchain network.
-Substrate-based blockchain nodes expose a number of capabilities:
-
-- Networking: Substrate nodes use the [`libp2p`](https://libp2p.io/) networking stack to allow the
-  nodes in the network to communicate with one another.
-- Consensus: Blockchains must have a way to come to
-  [consensus](https://docs.substrate.io/v3/advanced/consensus) on the state of the
-  network. Substrate makes it possible to supply custom consensus engines and also ships with
-  several consensus mechanisms that have been built on top of
-  [Web3 Foundation research](https://research.web3.foundation/en/latest/polkadot/NPoS/index.html).
-- RPC Server: A remote procedure call (RPC) server is used to interact with Substrate nodes.
-
-There are several files in the `node` directory - take special note of the following:
-
-- [`chain_spec.rs`](./node/src/chain_spec.rs): A
-  [chain specification](https://docs.substrate.io/v3/runtime/chain-specs) is a
-  source code file that defines a Substrate chain's initial (genesis) state. Chain specifications
-  are useful for development and testing, and critical when architecting the launch of a
-  production chain. Take note of the `development_config` and `testnet_genesis` functions, which
-  are used to define the genesis state for the local development chain configuration. These
-  functions identify some
-  [well-known accounts](https://docs.substrate.io/v3/tools/subkey#well-known-keys)
-  and use them to configure the blockchain's initial state.
-- [`service.rs`](./node/src/service.rs): This file defines the node implementation. Take note of
-  the libraries that this file imports and the names of the functions it invokes. In particular,
-  there are references to consensus-related topics, such as the
-  [longest chain rule](https://docs.substrate.io/v3/advanced/consensus#longest-chain-rule),
-  the [Aura](https://docs.substrate.io/v3/advanced/consensus#aura) block authoring
-  mechanism and the
-  [GRANDPA](https://docs.substrate.io/v3/advanced/consensus#grandpa) finality
-  gadget.
-
-After the node has been [built](#build), refer to the embedded documentation to learn more about the
-capabilities and configuration parameters that it exposes:
-
-```shell
+# Show CLI flags and subcommands
 ./target/release/substrate-task-auction --help
 ```
 
-### Runtime
+In [`node/src/chain_spec.rs`](./node/src/chain_spec.rs), the `dev` chain initializes `Alice` as the sole Aura/GRANDPA authority and sudo account, and endows `Alice`, `Bob`, `Alice//stash`, and `Bob//stash` with `1 << 60` units each. The default `local` chain configures `Alice` and `Bob` as authorities, `Alice` as sudo, and endows `Alice`–`Ferdie` plus their `//stash` accounts with `1 << 60` units each.
 
-In Substrate, the terms
-"[runtime](https://docs.substrate.io/v3/getting-started/glossary#runtime)" and
-"[state transition function](https://docs.substrate.io/v3/getting-started/glossary#state-transition-function-stf)"
-are analogous - they refer to the core logic of the blockchain that is responsible for validating
-blocks and executing the state changes they define. The Substrate project in this repository uses
-the [FRAME](https://docs.substrate.io/v3/runtime/frame) framework to construct a
-blockchain runtime. FRAME allows runtime developers to declare domain-specific logic in modules
-called "pallets". At the heart of FRAME is a helpful
-[macro language](https://docs.substrate.io/v3/runtime/macros) that makes it easy to
-create pallets and flexibly compose them to create blockchains that can address
-[a variety of needs](https://www.substrate.io/substrate-users/).
-
-Review the [FRAME runtime implementation](./runtime/src/lib.rs) included in this template and note
-the following:
-
-- This file configures several pallets to include in the runtime. Each pallet configuration is
-  defined by a code block that begins with `impl $PALLET_NAME::Config for Runtime`.
-- The pallets are composed into a single runtime by way of the
-  [`construct_runtime!`](https://crates.parity.io/frame_support/macro.construct_runtime.html)
-  macro, which is part of the core
-  [FRAME Support](https://docs.substrate.io/v3/runtime/frame#support-crate)
-  library.
-
-### Pallets
-
-The runtime in this project is constructed using many FRAME pallets that ship with the
-[core Substrate repository](https://github.com/paritytech/substrate/tree/master/frame) and a
-template pallet that is [defined in the `pallets`](./pallets/template/src/lib.rs) directory.
-
-A FRAME pallet is compromised of a number of blockchain primitives:
-
-- Storage: FRAME defines a rich set of powerful
-  [storage abstractions](https://docs.substrate.io/v3/runtime/storage) that makes
-  it easy to use Substrate's efficient key-value database to manage the evolving state of a
-  blockchain.
-- Dispatchables: FRAME pallets define special types of functions that can be invoked (dispatched)
-  from outside of the runtime in order to update its state.
-- Events: Substrate uses [events and errors](https://docs.substrate.io/v3/runtime/events-and-errors)
-  to notify users of important changes in the runtime.
-- Errors: When a dispatchable fails, it returns an error.
-- Config: The `Config` configuration interface is used to define the types and parameters upon
-  which a FRAME pallet depends.
+Connect with Polkadot-JS Apps at `https://polkadot.js.org/apps/#/explorer?rpc=ws://localhost:9944`.
 
 ### Run in Docker
 
-First, install [Docker](https://docs.docker.com/get-docker/) and
-[Docker Compose](https://docs.docker.com/compose/install/).
-
-Then run the following command to start a single node development chain.
-
-```bash
+```sh
+# Build and run the dev node (exposes port 9944)
 ./scripts/docker_run.sh
-```
 
-This command will firstly compile your code, and then start a local development network. You can
-also replace the default command
-(`cargo build --release && ./target/release/substrate-task-auction --dev --ws-external`)
-by appending your own. A few useful ones are as follow.
-
-```bash
-# Run Substrate node without re-compiling
-./scripts/docker_run.sh ./target/release/substrate-task-auction --dev --ws-external
-
-# Purge the local dev chain
-./scripts/docker_run.sh ./target/release/substrate-task-auction purge-chain --dev
-
-# Check whether the code is compilable
+# Run a custom command inside the container
 ./scripts/docker_run.sh cargo check
+./scripts/docker_run.sh ./target/release/substrate-task-auction purge-chain --dev
 ```
+
+### Unit Tests
+
+Pallet unit tests in [`pallets/task_auction/src/tests.rs`](./pallets/task_auction/src/tests.rs) cover `create`, `extend`, `bid`, `retract`, `confirm`, `cancel`, `dispute_arbitrate`, and `dispute_arbitrate_veto`:
+
+```sh
+cargo test -p pallet-task-auction
+```
+
+## Project Structure
+
+| Path | Description |
+| --- | --- |
+| [`node/`](./node) | Node binary crate (`substrate-task-auction`): CLI, Aura/GRANDPA service, genesis specs (`chain_spec.rs`), and standard RPC wiring (`rpc.rs`). |
+| [`runtime/`](./runtime) | FRAME runtime crate (`substrate-task-auction-runtime`): integrates `TaskAuction: pallet_task_auction` with `spec_version: 100`, `SS58Prefix: 42`, and 500 ms block time. |
+| [`pallets/task_auction/src/lib.rs`](./pallets/task_auction/src/lib.rs) | Core `pallet-task-auction` implementation (`Config`, storage, events, errors, 8 extrinsics, `Auction` helpers). |
+| [`pallets/task_auction/src/mock.rs`](./pallets/task_auction/src/mock.rs) | Mock runtime used by pallet unit tests. |
+| [`pallets/task_auction/src/tests.rs`](./pallets/task_auction/src/tests.rs) | Unit tests for all auction extrinsics and balance/storage transitions. |
+| [`pallets/task_auction/src/benchmarking.rs`](./pallets/task_auction/src/benchmarking.rs) | Unmodified template benchmarking stub (`do_something` / `Something::<T>`). |
+| [`docs/rust-setup.md`](./docs/rust-setup.md) | Platform-specific build dependency and `rustup` setup instructions. |
+| [`scripts/`](./scripts) | `init.sh` (adds nightly Wasm target) and `docker_run.sh` (`docker-compose` wrapper). |
+| [`docker-compose.yml`](./docker-compose.yml) | Container configuration using `paritytech/ci-linux:974ba3ac-20201006`. |
+| [`shell.nix`](./shell.nix), [`.envrc`](./.envrc) | Pinned Nix development shell (`2021-09-14` nightly) and `direnv`/`lorri` configuration. |
+| [`.github/workflows/check.yml`](./.github/workflows/check.yml) | GitHub Actions workflow checking release and `runtime-benchmarks` builds (targets `master`). |
+| [`Cargo.toml`](./Cargo.toml), [`Cargo.lock`](./Cargo.lock) | Workspace definition (`node`, `pallets/task_auction`, `runtime`) and locked dependencies. |
+| [`LICENSE`](./LICENSE) | The Unlicense. |
+
+## Related Repositories
+
+- [wzli/DecentralizedTaskAuction](https://github.com/wzli/DecentralizedTaskAuction)
+- [wzli/DecentralizedPathAuction](https://github.com/wzli/DecentralizedPathAuction)
+
+## License
+
+This project is released under [The Unlicense](./LICENSE) (`http://unlicense.org`).
